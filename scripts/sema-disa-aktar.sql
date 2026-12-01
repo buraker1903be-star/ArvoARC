@@ -5,16 +5,22 @@
 -- yalnızca canlı veritabanında. Depo veritabanını yeniden kuramıyor,
 -- denetim fonksiyon gövdelerini göremiyor.
 --
--- Kullanım: Supabase → SQL Editor'de bu dosyanın tamamını çalıştırın.
--- Tek satır, tek sütun (ddl) döner. Hücreyi kopyalayıp
--- supabase/schema/canli-sema.sql dosyasına yapıştırın.
+-- Kullanım (yeğlenen, ara adımsız): hedef depoda geçici bir oturum rolü
+-- alıp doğrudan dosyaya yazın —
+--   eval "$(supabase db dump --linked --dry-run 2>&1 | grep '^export PG')"
+--   psql -q -A -t -X -v ON_ERROR_STOP=1 -f scripts/sema-disa-aktar.sql -o /tmp/dokum.txt
+--   node scripts/sema-kaydet.mjs /tmp/dokum.txt <hedef-depo>
+-- Supabase → SQL Editor'de bu dosyanın tamamını çalıştırmak da olur:
+-- tek satır, tek sütun (ddl) döner, sonucu "Download CSV" ile indirin
+-- (hücreyi elle kopyalamayın, tırnak kaçışları bozuluyor).
 --
 -- Salt okunurdur: hiçbir şeyi değiştirmez. pg_dump'ın yerini tutmaz
--- (uzantılar, tablo yetkileri, domain ve bileşik tipler, private şemasındaki
+-- (uzantılar, SEKANS yetkileri, domain ve bileşik tipler, private şemasındaki
 -- tablolar yok) ama enum
 -- tiplerini, sekansları, tabloları, kimlik sütunlarını, varsayılanları,
 -- kısıtları, indeksleri, RLS'i, politikaları, görünümleri, fonksiyonları
--- (public ve private), fonksiyon yetkilerini ve tetikleyicileri kapsar.
+-- (public ve private), fonksiyon yetkilerini, TABLO/GÖRÜNÜM ve SÜTUN
+-- yetkilerini ve tetikleyicileri kapsar.
 -- ============================================================
 with recursive
 tablolar as (
@@ -212,6 +218,88 @@ fonksiyon_ddl as (
   where n.nspname in ('public', 'private') and p.prokind in ('f', 'p')
     and not exists (select 1 from pg_depend dep where dep.objid = p.oid and dep.deptype = 'e')
 ),
+-- TABLO VE GÖRÜNÜM YETKİLERİ. Fonksiyon yetkileriyle (85) aynı üslup:
+-- her nesne için ÖNCE revoke satırı, sonra yalnızca gerçekten var olan
+-- haklar.
+--
+-- Eskiden HİÇ taşınmıyordu — dosyada tek bir `on table` satırı yoktu.
+-- Düzenek (ArvoOS/tests/db/ortam.mjs) Supabase'in varsayılanını taklit
+-- edip public şemasındaki her tabloyu ve görünümü anon, authenticated ve
+-- service_role'a TAM yetkiyle açıyor; dökümden kurulan veritabanı bu
+-- yüzden CANLIDAN DAHA AÇIK oluyordu. Canlıda 151 nesnenin 71'inde
+-- anon'un hiçbir hakkı yok, testte hepsi anon'a açıktı. Bir görünümü
+-- anon'a kapatan tek şey migration'ın kendi revoke satırıydı; o yüzden
+-- döküm yenilense bile tablo/görünüm grant'i taşıyan migration'lar
+-- bekleyenler listesinden çıkarılamıyordu (AGENTS.md "Döküm GÖRÜNÜM
+-- yetkilerini taşımıyor"). 2026-10-28'den beri döküm yenilenemedi:
+-- 41 migration birikti, 9'u hem yetki taşıdığı hem de idempotent
+-- olmayan DDL içerdiği için ne listede kalabiliyor ne çıkabiliyordu.
+--
+-- ACL'i BOŞ (relacl is null) nesnede de revoke satırı YAZILIYOR,
+-- atlanmıyor. Boş ACL "yalnızca sahibi" demek; satırı atlamak düzenekteki
+-- toplu grant'i olduğu gibi bırakır, yani canlıda en kapalı olan nesne
+-- testte en açık görünür. Fonksiyonlarda aynı eleme 29.09.2026'da tam bu
+-- sonucu verdi (aşağıdaki nota bakın).
+--
+-- Revoke service_role'u da kapsıyor. Canlıda ops_* görünümlerinde
+-- service_role'un yalnızca select'i, sozlesme_onaylari'nda select+insert'i
+-- var; service_role revoke edilmezse düzenekteki toplu grant orada
+-- olduğu gibi kalırdı.
+--
+-- MAINTAIN hakkı AÇIKÇA yazılmıyor; tam yetki `grant all` ile veriliyor.
+-- MAINTAIN PostgreSQL 17'de geldi, tests/pg'nin CI'da kurduğu küme ise
+-- ubuntu'nun postgresql paketi (16): `grant maintain` orada sözdizimi
+-- hatası verip bütün dökümü düşürürdü. Kısmi hak kümesinde MAINTAIN
+-- düşüyor — vacuum/analyze hakkı, veri erişimi değil; hiçbir senaryo
+-- onu ölçmüyor.
+tablo_yetki_ddl as (
+  select c.relname as ad, 80 as sira,
+         format('revoke all on table public.%I from public, anon, authenticated, service_role;', c.relname)
+         || coalesce(E'\n' || (
+              select string_agg(format('grant %s on table public.%I to %I;', roller.haklar, c.relname, roller.rolname),
+                                E'\n' order by roller.rolname)
+              from (
+                select r.rolname,
+                       case when count(*) = (select count(*) from aclexplode(acldefault('r', c.relowner)) d
+                                             where d.privilege_type <> 'MAINTAIN')
+                            then 'all'
+                            else string_agg(lower(acl.privilege_type), ', ' order by acl.privilege_type) end as haklar
+                from aclexplode(c.relacl) acl
+                join pg_roles r on r.oid = acl.grantee
+                where r.rolname in ('anon', 'authenticated', 'service_role')
+                  and acl.privilege_type <> 'MAINTAIN'
+                group by r.rolname
+              ) roller), '') as ddl
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public' and c.relkind in ('r', 'v')
+),
+-- SÜTUN YETKİLERİ, tablo yetkilerinden SONRA (81 > 80).
+--
+-- `revoke all on table` sütun düzeyindeki hakları da siliyor; sütun
+-- grant'i önce gelse kendi revoke'u tarafından silinirdi.
+--
+-- Bunlar taşınmazsa MEŞRU akış kırılıyor, çünkü bazı tablolarda hak
+-- yalnızca sütun düzeyinde var: user_presence'ta authenticated'ın tablo
+-- düzeyinde select'i YOK (altı sütunda var), notifications ve
+-- internal_messages'ta update yalnızca belirli sütunlarda. Sadece tablo
+-- yetkileri yazılsa döküm bu akışları tümden kapatırdı.
+sutun_yetki_ddl as (
+  select c.relname || '.' || r.rolname as ad, 81 as sira,
+         format('grant %s (%s) on table public.%I to %I;',
+           lower(acl.privilege_type),
+           string_agg(quote_ident(a.attname), ', ' order by a.attnum),
+           c.relname, r.rolname) as ddl
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+    and a.attacl is not null
+  cross join lateral aclexplode(a.attacl) acl
+  join pg_roles r on r.oid = acl.grantee
+  where n.nspname = 'public' and c.relkind in ('r', 'v')
+    and r.rolname in ('anon', 'authenticated', 'service_role')
+  group by c.relname, r.rolname, acl.privilege_type
+),
 -- YETKİLER. Her fonksiyon için ÖNCE revoke satırı yazılır, sonra
 -- sahibi dışındaki yetkiler.
 --
@@ -255,13 +343,15 @@ hepsi as (
   select * from tablo_ddl union all select * from kisit_ddl union all
   select * from indeks_ddl union all select * from rls_ddl union all
   select * from politika_ddl union all select * from gorunum_ddl union all
-  select * from fonksiyon_ddl union all select * from yetki_ddl union all
+  select * from fonksiyon_ddl union all select * from tablo_yetki_ddl union all
+  select * from sutun_yetki_ddl union all select * from yetki_ddl union all
   select * from tetikleyici_ddl
 )
 select E'-- Canlı şema dışa aktarımı: ' || now()::date || E'\n-- scripts/sema-disa-aktar.sql ile üretildi. Elle düzenlemeyin.\n'
        || E'-- Sıra: tipler, sekanslar, tablolar, fonksiyonlar, varsayılanlar,\n'
        || E'-- kısıtlar, yabancı anahtarlar, indeksler, görünümler, RLS, politikalar,\n'
-       || E'-- yetkiler, tetikleyiciler. Fonksiyon gövdeleri tablolar tamamlanmadan\n'
+       || E'-- tablo/görünüm ve sütun yetkileri, fonksiyon yetkileri, tetikleyiciler.\n'
+       || E'-- Fonksiyon gövdeleri tablolar tamamlanmadan\n'
        || E'-- denetlenmesin diye:\n'
        || E'set check_function_bodies = false;\n'
        || E'-- Politikalar ve tetikleyiciler private şemasındaki fonksiyonlara dayanıyor.\n'
