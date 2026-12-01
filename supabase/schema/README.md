@@ -24,6 +24,22 @@ yüzden katalog ARC tabloları için hâlâ doğru. Yeniden üretirken sorguyu
 
 ## Nasıl güncellenir
 
+Konsolda oturum açmaya gerek yok; `psql` yolu hem daha kısa hem ara
+adımsız (hedef depo ikinci argümandan geliyor, verilmezse bu depo):
+
+```bash
+cd ../ArvoOS   # ya da hangi projenin şeması alınıyorsa
+eval "$(supabase db dump --linked --dry-run 2>&1 | grep '^export PG')"
+/opt/homebrew/opt/libpq/bin/psql -q -A -t -X -v ON_ERROR_STOP=1 \
+  -f ../ArvoARC/scripts/sema-disa-aktar.sql -o /tmp/dokum.txt
+node ../ArvoARC/scripts/sema-kaydet.mjs /tmp/dokum.txt .
+```
+
+`db dump --dry-run` hiçbir şey yazmıyor, yalnızca geçici bir oturum rolü
+için `export PG*` satırlarını basıyor. Yolun tamamı salt okunur.
+
+SQL Editor'den de alınabilir:
+
 1. Supabase → SQL Editor'de `scripts/sema-disa-aktar.sql` dosyasının tamamını
    çalıştırın. Salt okunurdur, hiçbir şeyi değiştirmez; veri ve sır içermez.
 2. Sonucu **Download CSV** ile indirin.
