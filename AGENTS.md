@@ -85,6 +85,12 @@ authenticated;` yazın**, sonra yalnızca gereken role `grant` verin. Gerekçe:
 düzeltince onu sabitleyen testi de ekleyin. **`tests/db/yetki.test.mjs` hangi
 fonksiyonun kime açık olduğunu sabitler.** Ayrıntı: `docs/testler.md`.
 
+## Gizli bilgi ve veri
+
+- Anahtar, token ve `.env*` içeriği ekrana basılmaz, log'a yazılmaz, commit'lenmez.
+  Yeni değişken `.env.example`'a yalnızca adıyla eklenir.
+- Testte, örnekte ve ekran görüntüsünde gerçek müşteri verisi kullanılmaz; sahte veri üretilir.
+
 ## Kontroller
 
 `npx tsc --noEmit`, `npm run lint`, `npm test`, `npm run test:db` — dördü de CI'da
