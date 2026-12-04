@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./node_modules/**)",
+      "Read(./.next/**)",
+      "Read(./dist/**)",
+      "Read(./build/**)",
+      "Read(./coverage/**)",
+      "Read(./.vercel/**)",
+      "Read(./supabase/.temp/**)",
+      "Read(./package-lock.json)",
+      "Read(./pnpm-lock.yaml)",
+      "Read(./yarn.lock)",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/*.min.js)",
+      "Read(./**/*.map)",
+      "Read(./public/**/*.{png,jpg,jpeg,gif,webp,mp4,pdf})"
+    ]
+  }
+}
